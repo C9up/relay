@@ -2,8 +2,9 @@
  * @c9up/relay — Realtime SSE SDK for the Ream framework.
  *
  * Adonis-Transmit-style API: `authorize` channels, `broadcast` events,
- * `on` lifecycle hooks. The provider auto-registers SSE routes at
- * `/__relay/events`, `/__relay/subscribe`, `/__relay/unsubscribe`.
+ * `on` lifecycle hooks. The SSE routes `/__relay/events`,
+ * `/__relay/subscribe` and `/__relay/unsubscribe` exist once the application
+ * calls `relay.registerRoutes()` from a preload; the provider declares none.
  *
  * @implements MISS-20
  */

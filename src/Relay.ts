@@ -1,8 +1,9 @@
 /**
  * Relay — realtime SSE SDK for the Ream framework. Shape mirrors
  * `@adonisjs/transmit`: app code is limited to ONE provider entry + a
- * handful of `authorize` / `broadcast` calls. The provider auto-
- * registers three routes against the host router:
+ * handful of `authorize` / `broadcast` calls. `relay.registerRoutes()`,
+ * called from a preload, mounts three routes on the host router (the
+ * provider declares none itself):
  *
  *     GET  /__relay/events      (the first frame carries the connection's uid)
  *     POST /__relay/subscribe   { uid, channel }
@@ -393,7 +394,7 @@ function emptyListenerTable(): ListenerTable {
  * package to import `@c9up/ream`.
  *
  * Apps consume this through `relay.registerRoutes((route) => { … })`
- * to attach auth middleware on the auto-registered SSE endpoints:
+ * to attach auth middleware on the SSE endpoints it mounts:
  *
  *   relay.registerRoutes((route) => {
  *     route.middleware('auth')
@@ -827,22 +828,23 @@ export class Relay {
 		});
 	}
 
-	// ─── Auto-registered route customization ──────────────────
+	// ─── SSE routes ───────────────────────────────────────────
 
 	/**
-	 * Hook into the three auto-registered SSE routes
-	 * (`GET /__relay/events`, `POST /__relay/subscribe`,
-	 * `POST /__relay/unsubscribe`) — typically to attach an auth
-	 * middleware so `ctx.auth` is populated by the time
-	 * `relay.subscribe(...)` calls back into the authorizer.
+	 * Mount the three SSE routes (`GET /__relay/events`,
+	 * `POST /__relay/subscribe`, `POST /__relay/unsubscribe`). They do not
+	 * exist until this is called; call it from a preload. The optional
+	 * customizer typically attaches an auth middleware so `ctx.auth` is
+	 * populated by the time `relay.subscribe(...)` calls back into the
+	 * authorizer.
 	 *
 	 *   relay.registerRoutes((route) => {
 	 *     route.middleware('auth')
 	 *   })
 	 *
 	 * The callback runs once per route, against the host router's
-	 * route-builder object. Repeated calls overwrite the previous
-	 * customizer — last call wins.
+	 * route-builder object. The routes are mounted once: a later call
+	 * cannot rebuild them, and warns if it passes a customizer.
 	 *
 	 * Equivalent of AdonisJS Transmit's
 	 * `transmit.registerRoutes((route) => route.middleware(['auth']))`.
@@ -1169,11 +1171,11 @@ export class Relay {
 		};
 	}
 
-	// ─── Connection / subscription (called by the provider routes) ─
+	// ─── Connection / subscription (called by the SSE routes) ─────
 
 	/**
-	 * Register a freshly-opened SSE stream. Called by the auto-registered
-	 * `GET /__relay/events` route handler.
+	 * Register a freshly-opened SSE stream. Called by the
+	 * `GET /__relay/events` route handler that `registerRoutes()` mounts.
 	 *
 	 * SECURITY: the uid is issued by the server — a fresh `randomUUID()` for
 	 * every connection — and never chosen by the client, who learns it from

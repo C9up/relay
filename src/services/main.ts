@@ -4,9 +4,9 @@
  * `import transmit from '@adonisjs/transmit/services/main'` ergonomics.
  *
  * The instance is lazily initialised on first access. The provider
- * (`@c9up/relay/provider`) wires the auto-registered SSE routes
- * against the same instance so route handlers and `broadcast` calls
- * always meet on the same map.
+ * (`@c9up/relay/provider`) binds this same instance, so the SSE routes
+ * that `relay.registerRoutes()` mounts and `broadcast` calls always meet
+ * on the same map.
  */
 
 import { E_RELAY_INTERNAL } from "../errors.js";
