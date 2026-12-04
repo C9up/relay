@@ -1,7 +1,23 @@
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
+
+// The Redis fan-out suite needs a Redis server on REDIS_TEST_URL. In CI the
+// file is always loaded and refuses to run without one. Elsewhere, with no
+// URL, it is left out of the run and said so, rather than declared empty
+// (Vitest fails a file with no suite) or reported as skipped.
+const redisSuite = "tests/integration/redis-fan-out.test.ts";
+const withoutRedis =
+	process.env.REDIS_TEST_URL === undefined && process.env.CI === undefined;
+if (withoutRedis) {
+	console.warn(
+		`[relay] REDIS_TEST_URL is not set: ${redisSuite} does not run. Start a Redis and set it to run the suite.`,
+	);
+}
 
 export default defineConfig({
 	test: {
+		exclude: withoutRedis
+			? [...configDefaults.exclude, redisSuite]
+			: configDefaults.exclude,
 		coverage: {
 			provider: "v8",
 			include: ["src/**"],

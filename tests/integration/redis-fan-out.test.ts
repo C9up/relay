@@ -6,8 +6,9 @@
  * on its own.
  *
  * Needs a Redis server on REDIS_TEST_URL. CI starts one (relay-ci.yml) and
- * this suite refuses to run there without it. Outside CI, with no URL, the
- * suite is not declared at all, so nothing reads as a skipped pass.
+ * this suite refuses to run there without it. Outside CI, with no URL,
+ * vitest.config.ts leaves the file out of the run and says so, so nothing
+ * reads as a skipped pass.
  */
 
 import { QuasarConnection } from "@c9up/quasar";
