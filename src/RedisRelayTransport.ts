@@ -386,12 +386,19 @@ export class RedisRelayTransport implements RelayTransport {
 		}
 
 		const client = await this.#client();
+		// Each forgotten only once the client accepted its removal, so one that
+		// refused stays nameable. Every one is still attempted: stopping at the
+		// first refusal left the others live on the bus.
+		const failures: unknown[] = [];
 		for (const [owner, wrapper] of doomed) {
-			await client.unsubscribe(channel, wrapper);
-			// One at a time, so a failure halfway through leaves the rest
-			// nameable rather than losing them all with the one that refused.
-			this.#forget(channel, owner, wrapper);
+			try {
+				await client.unsubscribe(channel, wrapper);
+				this.#forget(channel, owner, wrapper);
+			} catch (error) {
+				failures.push(error);
+			}
 		}
+		rethrow(failures, `relay could not unsubscribe from '${channel}'`);
 	}
 
 	/** Drop one registration without touching the client. */
@@ -426,21 +433,42 @@ export class RedisRelayTransport implements RelayTransport {
 		// the connection. A borrowed one is not relay's to close — but the
 		// listeners are relay's to remove, and leaving them meant a shutdown
 		// that released nothing at all on the connection an application shares.
+		// A refusal does not stop the rest: the other channels are still
+		// released and an owned connection still closed, and the refusals are
+		// thrown once all of it was attempted.
+		const failures: unknown[] = [];
 		if (this.#resolved) {
 			for (const channel of [...this.#handlers.keys()]) {
-				await this.unsubscribe(channel);
+				try {
+					await this.unsubscribe(channel);
+				} catch (error) {
+					failures.push(error);
+				}
 			}
 		}
-		if (!this.#ownsConnection || !this.#resolved) return;
-		// FORGOTTEN before it is closed. Left cached, the quit client was handed
-		// straight back to the next `subscribe` — so an application that stops
-		// and starts again in one process, a hot reload or a test, came up on a
-		// socket that was already shut and never reached the bus again.
-		const pending = this.#resolved;
-		this.#resolved = undefined;
-		const client = await pending;
-		await client.quit?.();
+		if (this.#ownsConnection && this.#resolved) {
+			// FORGOTTEN before it is closed. Left cached, the quit client was
+			// handed straight back to the next `subscribe`, so an application
+			// that stops and starts again in one process, a hot reload or a
+			// test, came up on a socket that was already shut and never reached
+			// the bus again.
+			const pending = this.#resolved;
+			this.#resolved = undefined;
+			try {
+				const client = await pending;
+				await client.quit?.();
+			} catch (error) {
+				failures.push(error);
+			}
+		}
+		rethrow(failures, "relay could not release its Redis connection");
 	}
+}
+
+/** Throw what a cleanup collected: one failure as it is, several together. */
+function rethrow(failures: unknown[], message: string): void {
+	if (failures.length === 1) throw failures[0];
+	if (failures.length > 1) throw new AggregateError(failures, message);
 }
 
 function parseMessage(raw: string): unknown {

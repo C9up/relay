@@ -534,6 +534,91 @@ describe("relay > unsubscribing what was never subscribed", () => {
 		expect(seen).toEqual([]);
 	});
 
+	it("finishes a shutdown past a channel the client refused to release", async () => {
+		// Awaited one by one, the first refusal skipped the other channels and
+		// the quit: an owned connection stayed open after the shutdown.
+		const { client } = fakeRedis();
+		const visited: string[] = [];
+		const flaky: RelayPubSubClient & { quit: () => void } = {
+			...client,
+			unsubscribe(channel, handler) {
+				visited.push(channel);
+				if (channel === "first") throw new Error("the connection is busy");
+				return client.unsubscribe(channel, handler);
+			},
+			quit: () => client.quit(),
+		};
+		const transport = new RedisRelayTransport(() => flaky, true);
+		await transport.subscribe("first", () => {});
+		await transport.subscribe("second", () => {});
+
+		await expect(transport.disconnect()).rejects.toThrow("busy");
+
+		expect(visited).toEqual(["first", "second"]);
+		expect(client.unsubscribed.map(([channel]) => channel)).toEqual(["second"]);
+		expect(client.quits).toBe(1);
+	});
+
+	it("reports every refusal of a shutdown together", async () => {
+		const { client } = fakeRedis();
+		const flaky: RelayPubSubClient & { quit: () => void } = {
+			...client,
+			unsubscribe(channel) {
+				throw new Error(`refused ${channel}`);
+			},
+			quit() {
+				throw new Error("refused quit");
+			},
+		};
+		const transport = new RedisRelayTransport(() => flaky, true);
+		await transport.subscribe("first", () => {});
+		await transport.subscribe("second", () => {});
+
+		const failure = await transport.disconnect().then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+
+		if (!(failure instanceof AggregateError)) {
+			throw new Error("expected an AggregateError");
+		}
+		expect(
+			failure.errors.map((error) =>
+				error instanceof Error ? error.message : error,
+			),
+		).toEqual(["refused first", "refused second", "refused quit"]);
+	});
+
+	it("still removes the other listeners of a channel when one is refused", async () => {
+		const { client } = fakeRedis();
+		const first = (): void => {};
+		const second = (): void => {};
+		let refused: ((message: string, channel: string) => void) | undefined;
+		const flaky: RelayPubSubClient = {
+			...client,
+			unsubscribe(channel, handler) {
+				if (refused === undefined) {
+					refused = handler;
+					throw new Error("the connection is busy");
+				}
+				return client.unsubscribe(channel, handler);
+			},
+		};
+		const transport = new RedisRelayTransport(() => flaky);
+		await transport.subscribe("relay::broadcast", first);
+		await transport.subscribe("relay::broadcast", second);
+
+		await expect(transport.unsubscribe("relay::broadcast")).rejects.toThrow(
+			"busy",
+		);
+		expect(client.unsubscribed).toHaveLength(1);
+
+		// The refused one is still recorded, and only it is retried.
+		await transport.unsubscribe("relay::broadcast");
+		expect(client.unsubscribed).toHaveLength(2);
+		expect(client.unsubscribed[1]?.[1]).toBe(refused);
+	});
+
 	it("removes its own listeners even on a connection it does not own", async () => {
 		// A borrowed connection is not relay's to close — but the listeners it
 		// put there are its to remove, and leaving them meant a shutdown that
