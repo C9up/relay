@@ -636,6 +636,35 @@ describe("relay > unsubscribing what was never subscribed", () => {
 		expect(seen).toEqual([]);
 		expect(client.quits).toBe(0);
 	});
+
+	it("keeps a listener a borrowed connection refused to release, for a retry", async () => {
+		// The connection is not relay's to close, so it is still live and the
+		// listener still on it: forgetting the record would leave it receiving
+		// every broadcast with nothing left to name it by.
+		const { client } = fakeRedis();
+		let refuse = true;
+		const flaky: RelayPubSubClient = {
+			...client,
+			unsubscribe(channel, handler) {
+				if (refuse) throw new Error("the connection is busy");
+				return client.unsubscribe(channel, handler);
+			},
+		};
+		const transport = new RedisRelayTransport(() => flaky, false);
+		const seen: unknown[] = [];
+		await transport.subscribe("relay::broadcast", (m) => {
+			seen.push(m);
+		});
+
+		await expect(transport.disconnect()).rejects.toThrow("busy");
+		refuse = false;
+		await transport.disconnect();
+		await transport.publish("relay::broadcast", "late");
+
+		expect(seen).toEqual([]);
+		expect(client.unsubscribed).toHaveLength(1);
+		expect(client.quits).toBe(0);
+	});
 });
 
 /**
@@ -728,5 +757,40 @@ describe("relay > a connection that ended for good", () => {
 		await fixed.subscribe("relay::broadcast", () => {});
 		await fixed.disconnect();
 		expect(direct.client.unsubscribed).toHaveLength(1);
+	});
+
+	it("does not revive a listener from a closed owned Redis connection", async () => {
+		// The refused listener stayed recorded after `quit()` closed the owned
+		// client, so the next resolution took the closed client for one that
+		// had ended and carried the old listener over to the new one.
+		const first = ending();
+		first.client.unsubscribe = () => {
+			throw new Error("the connection is busy");
+		};
+		first.client.quit = () => {
+			first.client.status = "end";
+			first.handlers.clear();
+		};
+		const second = ending();
+		const resolver = vi
+			.fn<() => RelayPubSubClient>()
+			.mockReturnValueOnce(first.client)
+			.mockReturnValueOnce(second.client);
+		const transport = new RedisRelayTransport(resolver, true);
+		const old: unknown[] = [];
+		await transport.subscribe("relay::broadcast", (m) => {
+			old.push(m);
+		});
+
+		await expect(transport.disconnect()).rejects.toThrow("busy");
+		const fresh: unknown[] = [];
+		await transport.subscribe("relay::broadcast", (m) => {
+			fresh.push(m);
+		});
+		await transport.publish("relay::broadcast", "fresh");
+
+		expect(fresh).toEqual(["fresh"]);
+		expect(old).toEqual([]);
+		expect(second.handlers.get("relay::broadcast")?.size).toBe(1);
 	});
 });

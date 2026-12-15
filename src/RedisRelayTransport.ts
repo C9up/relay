@@ -454,14 +454,43 @@ export class RedisRelayTransport implements RelayTransport {
 			// the bus again.
 			const pending = this.#resolved;
 			this.#resolved = undefined;
+			// Taken now: a subscribe that resolves a fresh client while this one
+			// closes records wrappers that live on the fresh one.
+			const closing = new Set(this.#recorded().map(([, wrapper]) => wrapper));
 			try {
 				const client = await pending;
-				await client.quit?.();
+				if (client.quit !== undefined) {
+					await client.quit();
+					this.#release(client, closing);
+				}
 			} catch (error) {
 				failures.push(error);
 			}
 		}
 		rethrow(failures, "relay could not release its Redis connection");
+	}
+
+	/**
+	 * Forget what lived on an owned client that `quit()` closed.
+	 *
+	 * A wrapper the client refused to remove stays recorded so it can be
+	 * retried — but on a closed client there is nothing left to retry, and the
+	 * record outlived the socket: the next resolution saw the closed client as
+	 * one that had ended and carried the old wrapper over to the new client,
+	 * where it received every later broadcast next to its replacement.
+	 */
+	#release(
+		client: RelayPubSubClient,
+		closing: Set<(message: string, channel: string) => void>,
+	): void {
+		if (this.#settled === client) this.#settled = undefined;
+		for (const [channel, owners] of [...this.#handlers]) {
+			for (const [owner, list] of [...owners]) {
+				for (const wrapper of list) {
+					if (closing.has(wrapper)) this.#forget(channel, owner, wrapper);
+				}
+			}
+		}
 	}
 }
 
