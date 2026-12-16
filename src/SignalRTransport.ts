@@ -151,7 +151,11 @@ function sseDownstream(sse: HubSseStream): Downstream {
 	return {
 		isOpen: () => sse.isOpen(),
 		send: async (frame) => {
-			await sse.send("", frame);
+			// ream's stream answers false, and discards the frame, once a client
+			// that does not read has filled its buffer. A SignalR client kept
+			// after that misses invocations with nothing to tell it so; ended, it
+			// reconnects. Deliberate deviation from Transmit, as in Relay#write.
+			if (!(await sse.send("", frame)) && sse.isOpen()) await sse.end();
 		},
 		end: () => sse.end(),
 	};

@@ -113,6 +113,13 @@ The frames go out on the `$$relay/ping` event, which no application channel can
 collide with. Browser clients using `EventSource` never see them unless they
 add a listener for that name.
 
+A client that stops reading is not kept. ream's stream holds a bounded number
+of frames for it (256); once they are all waiting, the next frame cannot be
+written, and relay ends the stream with a warning on stderr rather than let the
+client miss events without knowing. Its `EventSource` reconnects; resync what
+it may have missed on `connect`. Hub connections over Server-Sent Events get
+the same rule.
+
 ### Channels nobody authorized
 
 `allowUnauthorizedChannels` is `false`, so a channel with no `authorize(...)`

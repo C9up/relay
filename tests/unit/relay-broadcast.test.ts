@@ -371,6 +371,105 @@ describe("relay > a delivery that rejects", () => {
 	});
 });
 
+/**
+ * ream's SSE stream keeps a bounded number of frames for a client that does
+ * not read; past that, `send` resolves false and the frame is gone. The relay
+ * read only rejections, so such a client stayed subscribed and silently missed
+ * events (436 of 4000 in the audit probe on the real server).
+ */
+describe("relay > a stream that refuses a frame", () => {
+	/** A stream that stays open but answers false: its buffer is full. */
+	function saturate(sse: ReturnType<typeof fakeSse>): void {
+		sse.send = async (event, data) => {
+			sse.sent.push({ event, data: asClientReadsIt(data) });
+			return false;
+		};
+	}
+
+	async function capturingStderr(fn: () => Promise<void>): Promise<string> {
+		const written: string[] = [];
+		const original = process.stderr.write.bind(process.stderr);
+		process.stderr.write = (chunk: string | Uint8Array): boolean => {
+			written.push(String(chunk));
+			return true;
+		};
+		try {
+			await fn();
+		} finally {
+			process.stderr.write = original;
+		}
+		return written.join("");
+	}
+
+	it("ends the stream of a client that stopped reading, says so, and keeps the others", async () => {
+		const r = new Relay({ allowUnauthorizedChannels: true });
+		const fast = await connectAndSubscribe(r, "u-fast", "feed");
+		const slow = await connectAndSubscribe(r, "u-slow", "feed");
+		const disconnected: string[] = [];
+		r.on("disconnect", ({ uid }) => {
+			disconnected.push(uid);
+		});
+		saturate(slow.sse);
+
+		const written = await capturingStderr(async () => {
+			r.broadcast("feed", { n: 1 });
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		});
+
+		// Ended, so its EventSource reconnects instead of carrying on with a
+		// gap nobody can see.
+		expect(slow.sse.isOpen()).toBe(false);
+		expect(disconnected).toEqual([slow.uid]);
+		expect(r.getSubscribersFor("feed")).toEqual([fast.uid]);
+		expect(written).toContain(`delivery to ${slow.uid} on 'feed'`);
+		expect(written).toContain("buffer is full");
+
+		r.broadcast("feed", { n: 2 });
+		expect(fast.sse.sent.map((f) => f.data)).toEqual([{ n: 1 }, { n: 2 }]);
+	});
+
+	it("drops a client whose keep-alive was refused", async () => {
+		vi.useFakeTimers();
+		try {
+			const r = new Relay({
+				allowUnauthorizedChannels: true,
+				pingInterval: 1_000,
+			});
+			await r.startTransport();
+			const slow = await connectAndSubscribe(r, "u-slow", "feed");
+			saturate(slow.sse);
+
+			await capturingStderr(async () => {
+				await vi.advanceTimersByTimeAsync(1_000);
+			});
+
+			expect(slow.sse.isOpen()).toBe(false);
+			expect(r.clientCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("drops, without a warning, a client whose stream closed under the write", async () => {
+		const r = new Relay({ allowUnauthorizedChannels: true });
+		const gone = await connectAndSubscribe(r, "u-gone", "feed");
+		// The socket goes while the frame is on its way, before the close
+		// callback has run: a client leaving, not a full buffer.
+		gone.sse.send = async () => {
+			gone.sse.isOpen = () => false;
+			return false;
+		};
+
+		const written = await capturingStderr(async () => {
+			r.broadcast("feed", { n: 1 });
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		});
+
+		expect(r.getSubscribersFor("feed")).toEqual([]);
+		expect(written).toBe("");
+	});
+});
+
 describe("relay > rejections that used to escape", () => {
 	/** Capture unhandled rejections and stderr for the duration of `fn`. */
 	async function watch(fn: () => Promise<void>) {

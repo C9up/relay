@@ -215,6 +215,32 @@ describe("relay > SignalR transport", () => {
 		expect(hub.stats().clients).toBe(0);
 	});
 
+	it("ends a stream that refused a frame, so the client reconnects", async () => {
+		const hub = new ChatHub();
+		const { router, connectionToken, stream } = await connectedClient(hub);
+		await router.routes.get("POST /hubs/chat")?.(
+			context(`/hubs/chat?id=${connectionToken}`, HANDSHAKE),
+		);
+		// The client stopped reading: ream's stream is still open, its buffer
+		// is full, and every write now answers false and discards the frame.
+		stream.sse.send = async () => false;
+
+		const invocation =
+			JSON.stringify({
+				type: 1,
+				target: "sendMessage",
+				arguments: [{ text: "lost" }],
+			}) + RS;
+		await router.routes.get("POST /hubs/chat")?.(
+			context(`/hubs/chat?id=${connectionToken}`, invocation),
+		);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+
+		expect(stream.sse.isOpen()).toBe(false);
+		expect(hub.disconnected).toHaveLength(1);
+		expect(hub.stats().clients).toBe(0);
+	});
+
 	it("refuses an upstream post with no negotiated token", async () => {
 		const { router } = mount(new ChatHub());
 		const ctx = context("/hubs/chat", HANDSHAKE);

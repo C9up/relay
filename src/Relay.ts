@@ -767,10 +767,7 @@ export class Relay {
 				this.#dropClient(uid);
 				continue;
 			}
-			void client.sse.send(PING_CHANNEL, {}).catch((error: unknown) => {
-				this.#warn(`keep-alive to ${uid} failed`, error);
-				this.#dropClient(uid);
-			});
+			this.#write(uid, client.sse, PING_CHANNEL, {}, `keep-alive to ${uid}`);
 		}
 	}
 
@@ -1065,18 +1062,15 @@ export class Relay {
 				dead.push(uid);
 				continue;
 			}
-			// Fire-and-forget — the underlying SSE writer queues onto a
-			// bounded mpsc, so a slow client cannot block the broadcast.
-			//
-			// Not awaited, but not unhandled either: a write that rejects is a
-			// client that cannot receive, so it is dropped rather than left in
-			// the map to fail on every later broadcast. Unhandled, that
-			// rejection took the process down on a default Node — one dead
-			// socket ending the broadcast for everybody.
-			void client.sse.send(channel, data).catch((error: unknown) => {
-				this.#warn(`delivery to ${uid} on '${channel}' failed`, error);
-				this.#dropClient(uid);
-			});
+			// Fire-and-forget, so a slow client cannot hold the broadcast up;
+			// a stream that refuses the frame is ended (see #write).
+			this.#write(
+				uid,
+				client.sse,
+				channel,
+				data,
+				`delivery to ${uid} on '${channel}'`,
+			);
 			reached++;
 		}
 		for (const uid of dead) this.#dropClient(uid);
@@ -1158,6 +1152,49 @@ export class Relay {
 	}
 
 	/** One place for the "it kept going, but you should know" line. */
+	/**
+	 * Hand one frame to a client's stream without waiting for it, and drop the
+	 * client when the stream does not take it.
+	 *
+	 * Not awaited, but not unhandled either: unhandled, a rejected write took
+	 * the process down on a default Node, one dead socket ending every other
+	 * client's stream.
+	 *
+	 * `send` resolving false is the other refusal. ream's stream keeps at most
+	 * 256 frames for a client that does not read, then answers false and
+	 * discards the frame; a client kept after that is still subscribed and
+	 * misses events with nothing to tell it so. Its stream is ended instead,
+	 * so the EventSource reconnects and the application can resync. Deliberate
+	 * deviation from Transmit, whose stream buffers in memory without bound
+	 * and so never drops: a bounded buffer is ream's, and ending the stream is
+	 * what makes the loss visible. A false from a stream that has closed is the
+	 * client leaving, dropped as such with no warning.
+	 */
+	#write(
+		uid: string,
+		sse: RelaySseStream,
+		event: string,
+		data: unknown,
+		what: string,
+	): void {
+		sse.send(event, data).then(
+			(taken) => {
+				if (taken || this.#clients.get(uid)?.sse !== sse) return;
+				if (sse.isOpen()) {
+					this.#warn(
+						what,
+						"the stream refused the frame (its buffer is full); ending it so the client reconnects",
+					);
+				}
+				this.#dropClient(uid);
+			},
+			(error: unknown) => {
+				this.#warn(`${what} failed`, error);
+				this.#dropClient(uid);
+			},
+		);
+	}
+
 	#warn(what: string, error: unknown): void {
 		process.stderr.write(
 			`[relay] ${what}: ${error instanceof Error ? error.message : String(error)}\n`,
@@ -1247,10 +1284,13 @@ export class Relay {
 		// uid it needs to subscribe or unsubscribe — it is connected to nothing
 		// it can use, so it is dropped rather than kept as a silent tenant of
 		// the client map. Unhandled, this rejection also ended the process.
-		void sse.send("connected", { uid }).catch((error: unknown) => {
-			this.#warn(`the connected frame for ${uid} failed`, error);
-			this.#dropClient(uid);
-		});
+		this.#write(
+			uid,
+			sse,
+			"connected",
+			{ uid },
+			`the connected frame for ${uid}`,
+		);
 		this.#emit("connect", { uid, context: ctx });
 		return { outcome: "ok", uid };
 	}
