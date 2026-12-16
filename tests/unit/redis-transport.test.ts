@@ -794,3 +794,105 @@ describe("relay > a connection that ended for good", () => {
 		expect(second.handlers.get("relay::broadcast")?.size).toBe(1);
 	});
 });
+
+describe("relay > an instance that only listens, after its connection ended", () => {
+	function ending() {
+		const redis = fakeRedis();
+		return {
+			...redis,
+			client: Object.assign(redis.client, { status: "ready" }),
+		};
+	}
+
+	/** What another instance's publish looks like from this one's client. */
+	function deliver(
+		redis: ReturnType<typeof ending>,
+		channel: string,
+		message: unknown,
+	): void {
+		for (const handler of redis.handlers.get(channel) ?? []) {
+			handler(JSON.stringify(message), channel);
+		}
+	}
+
+	it("subscribes the bus channel again on a fresh client without publishing", async () => {
+		vi.useFakeTimers();
+		try {
+			const first = ending();
+			const second = ending();
+			const resolver = vi
+				.fn<() => RelayPubSubClient>()
+				.mockReturnValueOnce(first.client)
+				.mockReturnValueOnce(second.client);
+			const transport = new RedisRelayTransport(resolver);
+			const seen: unknown[] = [];
+			await transport.subscribe("relay::broadcast", (m) => seen.push(m));
+
+			first.client.status = "end";
+			first.handlers.clear();
+			await vi.advanceTimersByTimeAsync(1000);
+			deliver(second, "relay::broadcast", { n: 1 });
+
+			expect(resolver).toHaveBeenCalledTimes(2);
+			expect(seen).toEqual([{ n: 1 }]);
+			await transport.disconnect();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("tries again on its own while Redis is still down", async () => {
+		vi.useFakeTimers();
+		try {
+			const first = ending();
+			const refusing = ending();
+			refusing.client.subscribe = (_channel, _handler, options) => {
+				options?.onError?.(new Error("still down"));
+			};
+			const third = ending();
+			const resolver = vi
+				.fn<() => RelayPubSubClient>()
+				.mockReturnValueOnce(first.client)
+				.mockReturnValueOnce(refusing.client)
+				.mockReturnValueOnce(third.client);
+			const transport = new RedisRelayTransport(resolver);
+			const seen: unknown[] = [];
+			await transport.subscribe("relay::broadcast", (m) => seen.push(m));
+
+			first.client.status = "end";
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(resolver).toHaveBeenCalledTimes(2);
+			await vi.advanceTimersByTimeAsync(1000);
+			deliver(third, "relay::broadcast", "back");
+
+			expect(resolver).toHaveBeenCalledTimes(3);
+			expect(seen).toEqual(["back"]);
+			await transport.disconnect();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("stops checking once the transport is disconnected", async () => {
+		vi.useFakeTimers();
+		try {
+			const first = ending();
+			first.client.unsubscribe = () => {
+				throw new Error("the connection is busy");
+			};
+			const resolver = vi.fn(() => first.client);
+			const transport = new RedisRelayTransport(resolver);
+			await transport.subscribe("relay::broadcast", () => {});
+
+			// The refused listener stays recorded for a retry, but nothing may
+			// open a connection to carry it over after the shutdown.
+			await expect(transport.disconnect()).rejects.toThrow("busy");
+			first.client.status = "end";
+			await vi.advanceTimersByTimeAsync(5000);
+
+			expect(resolver).toHaveBeenCalledOnce();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+});

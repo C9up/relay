@@ -61,6 +61,12 @@ export type RelayPubSubResolver =
 	| RelayPubSubClient
 	| (() => RelayPubSubClient | Promise<RelayPubSubClient>);
 
+/**
+ * How often a transport with listeners checks that its client is still alive.
+ * One property read per tick; a client that ended is replaced within this.
+ */
+const HEAL_INTERVAL_MS = 1000;
+
 export class RedisRelayTransport implements RelayTransport {
 	readonly #source: RelayPubSubResolver;
 	/**
@@ -102,6 +108,8 @@ export class RedisRelayTransport implements RelayTransport {
 				wrappers: Array<[string, (message: string, channel: string) => void]>;
 		  }
 		| undefined;
+	/** The check that moves the listeners off a client that ended. */
+	#watch: ReturnType<typeof setInterval> | undefined;
 
 	/**
 	 * @param ownsConnection Whether closing the sockets is relay's business.
@@ -129,9 +137,10 @@ export class RedisRelayTransport implements RelayTransport {
 	 * lived on its subscriber socket, whose handlers quasar drops on `end` — was
 	 * never made again, so the instance stopped hearing the others for good,
 	 * silently. The next call resolves again and subscribes every recorded
-	 * wrapper on the new client. NAMED DEVIATION, better than upstream, whose
-	 * bus keeps the client it was built with. A client handed in directly is
-	 * kept whatever its state.
+	 * wrapper on the new client, and {@link #heal} makes that call on its own
+	 * for an instance that only listens. NAMED DEVIATION, better than
+	 * upstream, whose bus keeps the client it was built with. A client handed
+	 * in directly is kept whatever its state.
 	 */
 	#client(): Promise<RelayPubSubClient> {
 		if (this.#hasEnded()) {
@@ -168,6 +177,49 @@ export class RedisRelayTransport implements RelayTransport {
 			this.#resolved = attempt;
 		}
 		return this.#resolved;
+	}
+
+	/**
+	 * Start checking, while listeners are recorded, that the client they live
+	 * on has not ended. Only for a resolver: a client handed in directly is
+	 * kept whatever its state.
+	 *
+	 * Healing used to happen only inside `publish` and `subscribe`. An
+	 * instance that only receives (a worker, a node whose users never post)
+	 * never made either call after a Redis outage longer than the client's
+	 * retry budget, so it stayed off the bus channel for good, with no error.
+	 * Upstream's bus relies on the client reconnecting forever instead.
+	 */
+	#startWatching(): void {
+		if (typeof this.#source !== "function" || this.#watch !== undefined) {
+			return;
+		}
+		this.#watch = setInterval(() => this.#heal(), HEAL_INTERVAL_MS);
+		// A check must never be what keeps the process alive.
+		this.#watch.unref();
+	}
+
+	#stopWatching(): void {
+		clearInterval(this.#watch);
+		this.#watch = undefined;
+	}
+
+	/**
+	 * Move the listeners to a new client when theirs ended, or retry a move
+	 * that failed (Redis still down). A failure is left for the next tick: an
+	 * attempt lasts as long as the new client's own retries, which is the
+	 * backoff. Nothing to do while an attempt is in flight.
+	 */
+	#heal(): void {
+		if (this.#handlers.size === 0) {
+			this.#stopWatching();
+			return;
+		}
+		const stranded = this.#moving !== undefined && this.#resolved === undefined;
+		if (!this.#hasEnded() && !stranded) return;
+		this.#client().catch(() => {
+			// Retried on the next tick; `#moving` keeps what is to be carried.
+		});
 	}
 
 	/** Whether the client kept so far came from a resolver and has ended. */
@@ -254,6 +306,7 @@ export class RedisRelayTransport implements RelayTransport {
 		this.#handlers.set(channel, wrappers);
 		try {
 			await this.#listen(client, channel, wrapper);
+			this.#startWatching();
 		} catch (error) {
 			await this.#rollback(client, channel, handler, wrapper);
 			// The client's own error goes through as it is; a non-Error it threw is
@@ -436,6 +489,10 @@ export class RedisRelayTransport implements RelayTransport {
 		// A refusal does not stop the rest: the other channels are still
 		// released and an owned connection still closed, and the refusals are
 		// thrown once all of it was attempted.
+		// Before anything else: a listener the client refuses to release stays
+		// recorded, and a check left running would open a connection to carry
+		// it over after the shutdown.
+		this.#stopWatching();
 		const failures: unknown[] = [];
 		if (this.#resolved) {
 			for (const channel of [...this.#handlers.keys()]) {

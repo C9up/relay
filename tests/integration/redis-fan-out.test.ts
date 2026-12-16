@@ -11,7 +11,7 @@
  * reads as a skipped pass.
  */
 
-import { QuasarConnection } from "@c9up/quasar";
+import { QuasarConnection, QuasarManager } from "@c9up/quasar";
 import { Ignitor } from "@c9up/ream";
 import { createHyperServerFactory } from "@c9up/ream/bootstrap";
 import {
@@ -23,7 +23,7 @@ import {
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Hub, type HubContext } from "../../src/Hub.js";
 import { RedisRelayTransport } from "../../src/RedisRelayTransport.js";
-import { Relay } from "../../src/Relay.js";
+import { Relay, type RelaySseStream } from "../../src/Relay.js";
 import { SignalRAdapter } from "../../src/SignalRAdapter.js";
 import { registerHubRoutes } from "../../src/SignalRTransport.js";
 
@@ -209,6 +209,91 @@ if (url !== undefined) {
 			await sender.invoke("say", "after-restart", "back");
 			await until(() => heard.length > 0, "B to hear A after the reconnect");
 			expect(heard).toEqual([{ text: "back" }]);
+		});
+	});
+}
+
+if (url !== undefined) {
+	describe("relay > an instance that only listens, after Redis dropped it for good", () => {
+		const channel = `relay-test::listener::${process.pid}::${Date.now()}`;
+		// Its sockets are found by this name to be killed, and nothing else is.
+		const listenerName = `relay-listener-${process.pid}-${Date.now()}`;
+		let admin: QuasarConnection;
+		let speaker: QuasarConnection;
+		// A retry strategy that gives up at once: the first drop ends the
+		// connection for good, as a long outage does with quasar's generated
+		// config, and the manager hands out a fresh one afterwards.
+		const manager = new QuasarManager({
+			connection: "main",
+			connections: {
+				main: { url, connectionName: listenerName, retryStrategy: () => null },
+			},
+		});
+		const relays: Relay[] = [];
+
+		afterAll(async () => {
+			for (const relay of relays) await relay.shutdown();
+			await manager.quitAll();
+			await speaker?.quit();
+			await admin?.quit();
+		});
+
+		function stream(): RelaySseStream & { events: string[] } {
+			const events: string[] = [];
+			return {
+				id: "listener",
+				events,
+				isOpen: () => true,
+				async send(event) {
+					events.push(event);
+					return true;
+				},
+				onClose() {},
+				async end() {},
+			};
+		}
+
+		it("hears the others again without publishing anything itself", {
+			timeout: 30_000,
+		}, async () => {
+			admin = new QuasarConnection("admin", { url });
+			speaker = new QuasarConnection("speaker", { url });
+			const a = new Relay({
+				transport: new RedisRelayTransport(speaker),
+				transportChannel: channel,
+			});
+			const b = new Relay({
+				transport: new RedisRelayTransport(() => manager.connection("main")),
+				transportChannel: channel,
+			});
+			relays.push(a, b);
+			b.authorize("news/*", () => true);
+			await a.startTransport();
+			await b.startTransport();
+			const sse = stream();
+			const connected = b.connect(sse, {});
+			if (connected.outcome !== "ok") throw new Error("connect failed");
+			expect(await b.subscribe(connected.uid, "news/1", {})).toEqual({
+				ok: true,
+			});
+			const dropped = manager.connection("main");
+
+			const list: unknown = await admin.ioConnection.call("CLIENT", "LIST");
+			const ids = String(list)
+				.split("\n")
+				.filter((line) => line.includes(` name=${listenerName} `))
+				.map((line) => /\bid=(\d+)/.exec(line)?.[1])
+				.filter((id): id is string => id !== undefined);
+			expect(ids.length).toBeGreaterThan(0);
+			for (const id of ids)
+				await admin.ioConnection.call("CLIENT", "KILL", "ID", id);
+			await until(() => dropped.status === "end", "B's connection to end");
+
+			// Only A publishes from here on.
+			await until(() => {
+				a.broadcast("news/1", { n: 1 });
+				return sse.events.includes("news/1");
+			}, "B to hear A again");
 		});
 	});
 }
