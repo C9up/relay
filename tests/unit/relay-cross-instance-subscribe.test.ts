@@ -54,7 +54,7 @@ function sharedBus(): RelayTransport & { published: unknown[] } {
 	};
 }
 
-const user = (id: string): RelayContext => ({
+const user = (id: string | number | bigint): RelayContext => ({
 	auth: { isAuthenticated: true, user: { id } },
 });
 
@@ -166,6 +166,66 @@ describe("relay > a subscribe that lands on another instance", () => {
 
 		expect(seenOnA).toEqual(["news/1"]);
 		expect(seenOnB).toEqual([]);
+	});
+
+	it("reaches the holder for a user whose id is a number (a Lucid primary key)", async () => {
+		const { a, b } = await twoInstances();
+		const sse = fakeSse();
+		const connected = a.connect(sse, user(7));
+		if (connected.outcome !== "ok") throw new Error("connect failed");
+
+		expect(await b.subscribe(connected.uid, "news/1", user(7))).toEqual({
+			ok: true,
+		});
+
+		expect(a.getSubscribersFor("news/1")).toEqual([connected.uid]);
+		b.broadcast("news/1", { hello: 1 });
+		expect(sse.sent.map((frame) => frame.event)).toEqual([
+			"connected",
+			"news/1",
+		]);
+	});
+
+	it("reaches the holder for a bigint id instead of reporting the bus down", async () => {
+		const { a, b } = await twoInstances();
+		const connected = a.connect(fakeSse(), user(7n));
+		if (connected.outcome !== "ok") throw new Error("connect failed");
+
+		expect(await b.subscribe(connected.uid, "news/1", user(7n))).toEqual({
+			ok: true,
+		});
+
+		expect(a.getSubscribersFor("news/1")).toEqual([connected.uid]);
+	});
+
+	it("takes a numeric id and its decimal text as the same user", async () => {
+		const { a, b } = await twoInstances();
+		const connected = a.connect(fakeSse(), user(7));
+		if (connected.outcome !== "ok") throw new Error("connect failed");
+
+		await b.subscribe(connected.uid, "news/1", user("7"));
+		await b.subscribe(connected.uid, "news/2", user(8));
+
+		expect(a.getSubscribersFor("news/1")).toEqual([connected.uid]);
+		expect(a.getSubscribersFor("news/2")).toEqual([]);
+	});
+
+	it("refuses with 403 an authenticated request whose user id cannot be keyed, and relays nothing", async () => {
+		const { bus, a, b } = await twoInstances();
+		const noId: RelayContext = { auth: { isAuthenticated: true } };
+		const connected = a.connect(fakeSse(), noId);
+		if (connected.outcome !== "ok") throw new Error("connect failed");
+		const refused = { ok: false, status: 403, code: "E_RELAY_NOT_OWNER" };
+
+		expect(await b.subscribe(connected.uid, "news/1", noId)).toEqual(refused);
+		expect(await b.unsubscribe(connected.uid, "news/1", noId)).toBe(
+			"forbidden",
+		);
+		expect(bus.published).toEqual([]);
+		// Not taken for anonymous on the holder either.
+		expect(await a.subscribe(connected.uid, "news/1", noId)).toEqual(refused);
+		expect(await a.subscribe(connected.uid, "news/1", {})).toEqual(refused);
+		expect(a.getSubscribersFor("news/1")).toEqual([]);
 	});
 
 	it("answers E_RELAY_NOT_CONNECTED without a bus, as before", async () => {

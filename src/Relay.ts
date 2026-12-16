@@ -38,7 +38,7 @@ import {
 	E_RELAY_TRANSPORT_SUPERSEDED,
 	E_RELAY_TRANSPORT_UNRELEASED,
 } from "./errors.js";
-import type { Hub, HubFanOut } from "./Hub.js";
+import { type Hub, type HubFanOut, userIdKey } from "./Hub.js";
 import type { SignalRAdapter } from "./SignalRAdapter.js";
 
 /**
@@ -88,7 +88,11 @@ export interface RelaySseStream {
 /** Auth state forwarded to authorize callbacks. */
 export interface RelayAuth {
 	isAuthenticated: boolean;
-	user?: { id: string; [key: string]: unknown };
+	/**
+	 * A number or a bigint id (an auto-increment primary key) is the same user
+	 * as its decimal text: relay compares ids that way.
+	 */
+	user?: { id: string | number | bigint; [key: string]: unknown };
 	roles?: string[];
 	permissions?: string[];
 }
@@ -1333,7 +1337,8 @@ export class Relay {
 	 *
 	 * With a bus, a uid this instance does not hold is relayed to the one that
 	 * does, which checks ownership before applying it; the answer is then
-	 * `'ok'` once the bus has the message, as Transmit's.
+	 * `'ok'` once the bus has the message, as Transmit's — `'forbidden'` when
+	 * the requester's user id cannot be keyed, since no holder could match it.
 	 */
 	async unsubscribe(
 		uid: unknown,
@@ -1352,7 +1357,15 @@ export class Relay {
 				channel.length <= 256 &&
 				channelNameProblem(channel) === null
 			) {
-				await this.#relaySubscription("unsubscribe", uid, channel, ctx);
+				const relayed = await this.#relaySubscription(
+					"unsubscribe",
+					uid,
+					channel,
+					ctx,
+				);
+				if (!relayed.ok && relayed.code === "E_RELAY_NOT_OWNER") {
+					return "forbidden";
+				}
 			}
 			return "ok";
 		}
@@ -1545,8 +1558,10 @@ export class Relay {
 		client: { auth?: RelayAuth; session?: string },
 		ctx: RelayContext,
 	): SubscribeResult | null {
+		const owner = userIdOf(client.auth);
 		if (
-			userIdOf(client.auth) !== userIdOf(ctx.auth) ||
+			owner === null ||
+			owner !== userIdOf(ctx.auth) ||
 			client.session !== sessionOf(ctx)
 		) {
 			return { ok: false, status: 403, code: "E_RELAY_NOT_OWNER" };
@@ -1600,6 +1615,11 @@ export class Relay {
 			return { ok: false, status: 400, code: "E_RELAY_NOT_CONNECTED" };
 		}
 		const user = userIdOf(ctx.auth);
+		// No holder could match it: refused here rather than acknowledged and
+		// then dropped there. The answer the holder's own check gives.
+		if (user === null) {
+			return { ok: false, status: 403, code: "E_RELAY_NOT_OWNER" };
+		}
 		const session = sessionOf(ctx);
 		const message: RelaySubscriptionMessage = {
 			type,
@@ -1638,8 +1658,10 @@ export class Relay {
 	#applyRelayedSubscription(message: RelaySubscriptionMessage): void {
 		const client = this.#clients.get(message.uid);
 		if (client === undefined) return;
+		const owner = userIdOf(client.auth);
 		if (
-			userIdOf(client.auth) !== message.user ||
+			owner === null ||
+			owner !== message.user ||
 			client.session !== message.session
 		) {
 			return;
@@ -1854,9 +1876,20 @@ function encodePayload(payload: unknown): string {
 	return JSON.stringify(payload) ?? "null";
 }
 
-/** The user an auth slice identifies, or `undefined` for an anonymous one. */
-function userIdOf(auth: RelayAuth | undefined): string | undefined {
-	return auth?.isAuthenticated === true ? auth.user?.id : undefined;
+/**
+ * The user an auth slice identifies, as the hubs key it (`userIdKey`): a
+ * number or a bigint id as its decimal text, so the id compares equal on every
+ * request and travels in a bus envelope as the string the holder checks.
+ * `undefined` for an anonymous slice; `null` for an authenticated one whose id
+ * cannot be keyed, which owns nothing and matches nothing.
+ *
+ * The raw id used to be compared and relayed as it came: a numeric id went
+ * into the envelope as a number the holder's shape check drops (the subscribe
+ * was acknowledged and lost), and a bigint one could not be serialised at all.
+ */
+function userIdOf(auth: RelayAuth | undefined): string | undefined | null {
+	if (auth?.isAuthenticated !== true) return undefined;
+	return userIdKey(auth.user?.id) ?? null;
 }
 
 /**
@@ -1877,7 +1910,7 @@ function sessionOf(ctx: RelayContext): string | undefined {
  */
 function ownerOf(ctx: RelayContext): string | undefined {
 	const user = userIdOf(ctx.auth);
-	if (user !== undefined) return `user:${user}`;
+	if (typeof user === "string") return `user:${user}`;
 	const ip = ctx.request?.ip?.();
 	return typeof ip === "string" && ip !== "" ? `ip:${ip}` : undefined;
 }
