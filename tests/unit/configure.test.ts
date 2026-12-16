@@ -75,4 +75,16 @@ describe("relay > configure", () => {
 		// mistake a generated file must not make.
 		expect(files[0]?.content).toContain("from '@c9up/relay'");
 	});
+
+	it("tells an application to name its bus channel, which keyPrefix and db do not isolate", async () => {
+		const { files, codemods } = fakeCodemods();
+
+		await configure(codemods);
+
+		// Two applications on one Redis server with the default channel heard
+		// each other's broadcasts: pub/sub ignores the key prefix and the db.
+		const content = files[0]?.content ?? "";
+		expect(content).toMatch(/\/\/\s+channel: '[^']+',/);
+		expect(content).toContain("keyPrefix and db");
+	});
 });

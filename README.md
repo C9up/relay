@@ -79,6 +79,10 @@ it is `relay::broadcast`. Passing the driver on its own
 (`transport: transports.redis(…)`, with `transportChannel` beside it) is the
 form this config had before and still resolves.
 
+Give each application its own channel when several share one Redis server.
+Pub/sub ignores the connection's `keyPrefix` and database number, so two
+applications on the default channel receive each other's broadcasts.
+
 With a bus, a `subscribe` or `unsubscribe` may land on any instance: the one it
 reaches authorizes it, then relays it to the instance holding the stream, which
 applies it only if the requester is the user and session that opened the stream

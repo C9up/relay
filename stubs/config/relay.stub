@@ -15,5 +15,13 @@ export default defineConfig({
 
   // Without a transport, a broadcast reaches the SSE clients of the instance
   // that made it and no further. Uncomment as soon as there are two.
-  // transport: { driver: transports.redis({ connection: 'main' }) },
+  //
+  // Name the channel after this application. Redis pub/sub ignores the
+  // connection's keyPrefix and db: every application on the same Redis server
+  // that keeps the default channel ('relay::broadcast') receives the others'
+  // broadcasts.
+  // transport: {
+  //   driver: transports.redis({ connection: 'main' }),
+  //   channel: 'my-app::relay',
+  // },
 })

@@ -172,6 +172,11 @@ export type RelayTransportSource = RelayTransport | (() => RelayTransport);
 /** Upstream's transport block: the driver, and the channel it publishes on. */
 export interface RelayTransportConfig {
 	driver: RelayTransportSource;
+	/**
+	 * Name it after the application when several share one Redis server:
+	 * pub/sub ignores the connection's key prefix and database number, so the
+	 * default channel is shared by all of them. Same default as upstream.
+	 */
 	channel?: string;
 }
 
@@ -242,7 +247,9 @@ export interface RelayConfig {
 	 * Bus channel the broadcasts are published on, when `transport` is given in
 	 * the flat form. Default `relay::broadcast`. Upstream spells this
 	 * `transport.channel`, which is also accepted — and wins when both are set,
-	 * since it is the one attached to the transport it configures.
+	 * since it is the one attached to the transport it configures. Applications
+	 * sharing one Redis server each need their own: see
+	 * {@link RelayTransportConfig.channel}.
 	 */
 	transportChannel?: string;
 	/**
