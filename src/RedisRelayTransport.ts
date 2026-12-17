@@ -510,15 +510,21 @@ export class RedisRelayTransport implements RelayTransport {
 			// test, came up on a socket that was already shut and never reached
 			// the bus again.
 			const pending = this.#resolved;
-			this.#resolved = undefined;
-			// Taken now: a subscribe that resolves a fresh client while this one
-			// closes records wrappers that live on the fresh one.
-			const closing = new Set(this.#recorded().map(([, wrapper]) => wrapper));
+			// Taken before anything is awaited: every wrapper recorded now lives
+			// on the connection being closed, while one a subscribe records
+			// during the close lives on a fresh client and must stay.
+			const closing = this.#recorded();
+			this.#retire();
 			try {
 				const client = await pending;
 				if (client.quit !== undefined) {
+					// Forgotten BEFORE the quit, whatever it answers: the
+					// connection is relay's and relay is closing it, so a listener
+					// it refused to release has nowhere left to be retried.
+					for (const [channel, wrapper] of closing) {
+						this.#forgetWrapper(channel, wrapper);
+					}
 					await client.quit();
-					this.#release(client, closing);
 				}
 			} catch (error) {
 				failures.push(error);
@@ -528,25 +534,30 @@ export class RedisRelayTransport implements RelayTransport {
 	}
 
 	/**
-	 * Forget what lived on an owned client that `quit()` closed.
+	 * Drop every reference to the owned client a shutdown is closing, in one
+	 * synchronous step, before its `quit()` is even called.
 	 *
-	 * A wrapper the client refused to remove stays recorded so it can be
-	 * retried — but on a closed client there is nothing left to retry, and the
-	 * record outlived the socket: the next resolution saw the closed client as
-	 * one that had ended and carried the old wrapper over to the new client,
-	 * where it received every later broadcast next to its replacement.
+	 * Kept as `#settled`, the closed client looked to the next resolution
+	 * exactly like one that had ended on its own, so `#move` carried its
+	 * listeners over to the new client: a listener the client had refused to
+	 * unsubscribe received every later broadcast next to its replacement. A
+	 * subscribe made while the quit was still pending did the same, before any
+	 * cleanup after the quit could run. With nothing left pointing at it, the
+	 * closed client is never a source to move listeners from.
 	 */
-	#release(
-		client: RelayPubSubClient,
-		closing: Set<(message: string, channel: string) => void>,
+	#retire(): void {
+		this.#resolved = undefined;
+		this.#settled = undefined;
+		this.#moving = undefined;
+	}
+
+	/** Drop `wrapper` from `channel`, whichever handler it was made for. */
+	#forgetWrapper(
+		channel: string,
+		wrapper: (message: string, channel: string) => void,
 	): void {
-		if (this.#settled === client) this.#settled = undefined;
-		for (const [channel, owners] of [...this.#handlers]) {
-			for (const [owner, list] of [...owners]) {
-				for (const wrapper of list) {
-					if (closing.has(wrapper)) this.#forget(channel, owner, wrapper);
-				}
-			}
+		for (const [owner, list] of [...(this.#handlers.get(channel) ?? [])]) {
+			if (list.includes(wrapper)) this.#forget(channel, owner, wrapper);
 		}
 	}
 }

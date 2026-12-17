@@ -793,6 +793,86 @@ describe("relay > a connection that ended for good", () => {
 		expect(old).toEqual([]);
 		expect(second.handlers.get("relay::broadcast")?.size).toBe(1);
 	});
+
+	it("does not revive a listener if a fresh subscription races an owned quit", async () => {
+		// While `quit()` was pending the closed client was still the one the
+		// transport had settled on: a subscribe made then took it for one that
+		// had ended and moved the refused listener onto the new client, where
+		// the cleanup after the quit could no longer reach it.
+		const first = ending();
+		first.client.unsubscribe = () => {
+			throw new Error("the connection is busy");
+		};
+		let finishQuit: () => void = () => {};
+		const quitting = new Promise<void>((resolve) => {
+			finishQuit = resolve;
+		});
+		first.client.quit = () => {
+			first.client.status = "end";
+			first.handlers.clear();
+			return quitting;
+		};
+		const second = ending();
+		const resolver = vi
+			.fn<() => RelayPubSubClient>()
+			.mockReturnValueOnce(first.client)
+			.mockReturnValueOnce(second.client);
+		const transport = new RedisRelayTransport(resolver, true);
+		const old: unknown[] = [];
+		await transport.subscribe("relay::broadcast", (m) => {
+			old.push(m);
+		});
+
+		const shutdown = transport.disconnect();
+		await vi.waitFor(() => expect(first.client.status).toBe("end"));
+		const fresh: unknown[] = [];
+		await transport.subscribe("relay::broadcast", (m) => {
+			fresh.push(m);
+		});
+		finishQuit();
+		await expect(shutdown).rejects.toThrow("busy");
+		await transport.publish("relay::broadcast", "fresh");
+
+		expect(fresh).toEqual(["fresh"]);
+		expect(old).toEqual([]);
+		expect(second.handlers.get("relay::broadcast")?.size).toBe(1);
+	});
+
+	it("does not revive a listener of an owned connection whose quit failed", async () => {
+		// The records were dropped only after a quit that resolved: one that
+		// closed the client and then rejected left the refused listener and the
+		// closed client in place, and the next resolution moved it over.
+		const first = ending();
+		first.client.unsubscribe = () => {
+			throw new Error("the connection is busy");
+		};
+		first.client.quit = () => {
+			first.client.status = "end";
+			first.handlers.clear();
+			throw new Error("the socket closed badly");
+		};
+		const second = ending();
+		const resolver = vi
+			.fn<() => RelayPubSubClient>()
+			.mockReturnValueOnce(first.client)
+			.mockReturnValueOnce(second.client);
+		const transport = new RedisRelayTransport(resolver, true);
+		const old: unknown[] = [];
+		await transport.subscribe("relay::broadcast", (m) => {
+			old.push(m);
+		});
+
+		await expect(transport.disconnect()).rejects.toBeInstanceOf(AggregateError);
+		const fresh: unknown[] = [];
+		await transport.subscribe("relay::broadcast", (m) => {
+			fresh.push(m);
+		});
+		await transport.publish("relay::broadcast", "fresh");
+
+		expect(fresh).toEqual(["fresh"]);
+		expect(old).toEqual([]);
+		expect(second.handlers.get("relay::broadcast")?.size).toBe(1);
+	});
 });
 
 describe("relay > an instance that only listens, after its connection ended", () => {
