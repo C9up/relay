@@ -515,19 +515,30 @@ export class RedisRelayTransport implements RelayTransport {
 			// during the close lives on a fresh client and must stay.
 			const closing = this.#recorded();
 			this.#retire();
+			let client: RelayPubSubClient | undefined;
 			try {
-				const client = await pending;
+				client = await pending;
 				if (client.quit !== undefined) {
-					// Forgotten BEFORE the quit, whatever it answers: the
-					// connection is relay's and relay is closing it, so a listener
-					// it refused to release has nowhere left to be retried.
-					for (const [channel, wrapper] of closing) {
-						this.#forgetWrapper(channel, wrapper);
-					}
 					await client.quit();
+					// Closed: nothing is left to retry on it.
+					this.#forgetAll(closing);
 				}
 			} catch (error) {
 				failures.push(error);
+				if (client?.quit !== undefined) {
+					if (hasEnded(client)) {
+						// The quit failed after the socket closed: the listeners
+						// went with it and must not move to a new client.
+						this.#forgetAll(closing);
+					} else if (this.#resolved === undefined) {
+						// The quit failed before anything closed: the client is
+						// still relay's and still holds its listeners, so it stays
+						// the current one for the next disconnect to retry. A
+						// subscribe that already resolved a fresh client wins.
+						this.#resolved = pending;
+						this.#settled = client;
+					}
+				}
 			}
 		}
 		rethrow(failures, "relay could not release its Redis connection");
@@ -549,6 +560,15 @@ export class RedisRelayTransport implements RelayTransport {
 		this.#resolved = undefined;
 		this.#settled = undefined;
 		this.#moving = undefined;
+	}
+
+	/** Forget every listed wrapper, on whichever channel it was recorded. */
+	#forgetAll(
+		wrappers: Array<[string, (message: string, channel: string) => void]>,
+	): void {
+		for (const [channel, wrapper] of wrappers) {
+			this.#forgetWrapper(channel, wrapper);
+		}
 	}
 
 	/** Drop `wrapper` from `channel`, whichever handler it was made for. */

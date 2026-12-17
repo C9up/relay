@@ -873,6 +873,41 @@ describe("relay > a connection that ended for good", () => {
 		expect(old).toEqual([]);
 		expect(second.handlers.get("relay::broadcast")?.size).toBe(1);
 	});
+
+	it("retries cleanup when an owned adapter rejected quit before closing", async () => {
+		// A quit that rejects before touching the connection leaves the client
+		// open and listening: it has to stay reachable, or a second shutdown
+		// resolves without ever asking it to release anything.
+		const first = ending();
+		const unsubscribe = first.client.unsubscribe.bind(first.client);
+		let refuse = true;
+		first.client.unsubscribe = (...args: Parameters<typeof unsubscribe>) => {
+			if (refuse) throw new Error("the connection is busy");
+			return unsubscribe(...args);
+		};
+		const quit = vi
+			.fn<() => Promise<void>>()
+			.mockRejectedValueOnce(new Error("quit refused"))
+			.mockImplementationOnce(async () => {
+				first.client.status = "end";
+			});
+		first.client.quit = quit;
+		const resolver = vi
+			.fn<() => RelayPubSubClient>()
+			.mockReturnValue(first.client);
+		const transport = new RedisRelayTransport(resolver, true);
+		await transport.subscribe("relay::broadcast", () => {});
+
+		await expect(transport.disconnect()).rejects.toBeInstanceOf(AggregateError);
+		expect(first.handlers.get("relay::broadcast")?.size).toBe(1);
+
+		refuse = false;
+		await transport.disconnect();
+
+		expect(quit).toHaveBeenCalledTimes(2);
+		expect(first.handlers.get("relay::broadcast")?.size ?? 0).toBe(0);
+		expect(resolver).toHaveBeenCalledTimes(1);
+	});
 });
 
 describe("relay > an instance that only listens, after its connection ended", () => {
