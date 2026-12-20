@@ -108,6 +108,17 @@ export class RedisRelayTransport implements RelayTransport {
 				wrappers: Array<[string, (message: string, channel: string) => void]>;
 		  }
 		| undefined;
+	/**
+	 * Owned clients a shutdown could not close, with the listeners they still
+	 * hold. Kept apart from {@link #resolved}, which holds one client at a
+	 * time: a subscribe made during the shutdown opens a fresh one, and the
+	 * old one must stay reachable for the next shutdown without its listeners
+	 * ever moving onto the new one.
+	 */
+	readonly #unclosed: Array<{
+		client: RelayPubSubClient;
+		wrappers: Array<[string, (message: string, channel: string) => void]>;
+	}> = [];
 	/** The check that moves the listeners off a client that ended. */
 	#watch: ReturnType<typeof setInterval> | undefined;
 
@@ -503,6 +514,7 @@ export class RedisRelayTransport implements RelayTransport {
 				}
 			}
 		}
+		if (this.#ownsConnection) await this.#closeUnclosed(failures);
 		if (this.#ownsConnection && this.#resolved) {
 			// FORGOTTEN before it is closed. Left cached, the quit client was
 			// handed straight back to the next `subscribe`, so an application
@@ -512,36 +524,55 @@ export class RedisRelayTransport implements RelayTransport {
 			const pending = this.#resolved;
 			// Taken before anything is awaited: every wrapper recorded now lives
 			// on the connection being closed, while one a subscribe records
-			// during the close lives on a fresh client and must stay.
+			// during the close lives on a fresh client and must stay. They leave
+			// the bookkeeping now, so the current client is never asked about
+			// them; a failed close keeps them in `#unclosed` instead.
 			const closing = this.#recorded();
+			this.#forgetAll(closing);
 			this.#retire();
 			let client: RelayPubSubClient | undefined;
 			try {
 				client = await pending;
-				if (client.quit !== undefined) {
-					await client.quit();
-					// Closed: nothing is left to retry on it.
-					this.#forgetAll(closing);
-				}
+				if (client.quit !== undefined) await client.quit();
 			} catch (error) {
 				failures.push(error);
-				if (client?.quit !== undefined) {
-					if (hasEnded(client)) {
-						// The quit failed after the socket closed: the listeners
-						// went with it and must not move to a new client.
-						this.#forgetAll(closing);
-					} else if (this.#resolved === undefined) {
-						// The quit failed before anything closed: the client is
-						// still relay's and still holds its listeners, so it stays
-						// the current one for the next disconnect to retry. A
-						// subscribe that already resolved a fresh client wins.
-						this.#resolved = pending;
-						this.#settled = client;
-					}
+				// The quit failed before anything closed: the client is still
+				// relay's and still holds its listeners. It is kept, with them,
+				// for the next disconnect — whatever else was resolved since.
+				// One that ended took its listeners with it.
+				if (client?.quit !== undefined && !hasEnded(client)) {
+					this.#unclosed.push({ client, wrappers: closing });
 				}
 			}
 		}
 		rethrow(failures, "relay could not release its Redis connection");
+	}
+
+	/**
+	 * Retry the cleanup of every owned client an earlier shutdown could not
+	 * close: take its remaining listeners off by name, then quit it. One that
+	 * closes, or turns out to have ended, is forgotten; the others stay.
+	 */
+	async #closeUnclosed(failures: unknown[]): Promise<void> {
+		for (const entry of this.#unclosed.splice(0)) {
+			const left: typeof entry.wrappers = [];
+			for (const item of entry.wrappers) {
+				try {
+					await entry.client.unsubscribe(item[0], item[1]);
+				} catch (error) {
+					failures.push(error);
+					left.push(item);
+				}
+			}
+			try {
+				await entry.client.quit?.();
+			} catch (error) {
+				failures.push(error);
+				if (!hasEnded(entry.client)) {
+					this.#unclosed.push({ client: entry.client, wrappers: left });
+				}
+			}
+		}
 	}
 
 	/**

@@ -908,6 +908,55 @@ describe("relay > a connection that ended for good", () => {
 		expect(first.handlers.get("relay::broadcast")?.size ?? 0).toBe(0);
 		expect(resolver).toHaveBeenCalledTimes(1);
 	});
+
+	it("retries the old quit after a fresh subscription races a refused shutdown", async () => {
+		// The old client refused to close while a subscribe resolved a fresh
+		// one: the old client must stay reachable on its own, not only when
+		// nothing else was resolved since.
+		const first = ending();
+		const unsubscribe = first.client.unsubscribe.bind(first.client);
+		let refuse = true;
+		first.client.unsubscribe = (...args: Parameters<typeof unsubscribe>) => {
+			if (refuse) throw new Error("the connection is busy");
+			return unsubscribe(...args);
+		};
+		let failQuit: (error: Error) => void = () => {};
+		const quit = vi
+			.fn<() => Promise<void>>()
+			.mockImplementationOnce(
+				() =>
+					new Promise<void>((_, reject) => {
+						failQuit = reject;
+					}),
+			)
+			.mockImplementationOnce(async () => {
+				first.client.status = "end";
+			});
+		first.client.quit = quit;
+		const second = ending();
+		second.client.quit = async () => {
+			second.client.status = "end";
+		};
+		const resolver = vi
+			.fn<() => RelayPubSubClient>()
+			.mockReturnValueOnce(first.client)
+			.mockReturnValueOnce(second.client);
+		const transport = new RedisRelayTransport(resolver, true);
+		await transport.subscribe("relay::broadcast", () => {});
+
+		const shutdown = transport.disconnect();
+		await vi.waitFor(() => expect(quit).toHaveBeenCalledTimes(1));
+		await transport.subscribe("relay::broadcast", () => {});
+		failQuit(new Error("quit refused"));
+		await expect(shutdown).rejects.toBeInstanceOf(AggregateError);
+
+		refuse = false;
+		await transport.disconnect();
+
+		expect(quit).toHaveBeenCalledTimes(2);
+		expect(first.handlers.get("relay::broadcast")?.size ?? 0).toBe(0);
+		expect(second.handlers.get("relay::broadcast")?.size ?? 0).toBe(0);
+	});
 });
 
 describe("relay > an instance that only listens, after its connection ended", () => {
