@@ -36,8 +36,7 @@ import {
  * close its connection: the guards are what it takes to be connected.
  */
 export type DispatchResult =
-	| { ok: true; result: unknown }
-	| { ok: false; denial?: HubDenial };
+	{ ok: true; result: unknown } | { ok: false; denial?: HubDenial };
 
 /**
  * The auth state a hub reads: the request's, as the transport hands it over.

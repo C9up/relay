@@ -31,8 +31,7 @@ export interface FakeRelayPredicate {
 }
 
 export type FakeRelayPredicateArg =
-	| FakeRelayPredicate
-	| ((event: CapturedBroadcast) => boolean);
+	FakeRelayPredicate | ((event: CapturedBroadcast) => boolean);
 
 export class FakeRelay {
 	#captured: CapturedBroadcast[] = [];

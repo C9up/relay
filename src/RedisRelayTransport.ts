@@ -58,8 +58,7 @@ export interface RelayPubSubClient {
  * broadcast.
  */
 export type RelayPubSubResolver =
-	| RelayPubSubClient
-	| (() => RelayPubSubClient | Promise<RelayPubSubClient>);
+	RelayPubSubClient | (() => RelayPubSubClient | Promise<RelayPubSubClient>);
 
 /**
  * How often a transport with listeners checks that its client is still alive.

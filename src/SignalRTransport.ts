@@ -243,9 +243,7 @@ function accessTokenExpiry(auth: HubAuth): number | undefined {
  * every other one.
  */
 type Identity =
-	| { kind: "anonymous" }
-	| { kind: "user"; id: string }
-	| { kind: "unusable" };
+	{ kind: "anonymous" } | { kind: "user"; id: string } | { kind: "unusable" };
 
 /**
  * The identity of an auth slice. A string id is taken as given; a number or a
