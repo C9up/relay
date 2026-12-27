@@ -129,7 +129,12 @@ export interface ConnectedHubClient {
 	id: string;
 	groups: Set<string>;
 	auth: HubContext["auth"];
-	send: (event: string, data: unknown) => void;
+	/**
+	 * `fanOut` is given when the same event goes to several clients: one object
+	 * for all of them. A transport can keep the encoded event under it, and
+	 * write it once instead of once per client.
+	 */
+	send: (event: string, data: unknown, fanOut?: object) => void;
 	/**
 	 * Close the connection's stream or socket. {@link Hub.disconnect} calls it
 	 * after taking the client off the hub; without it, a disconnect only does
@@ -609,10 +614,11 @@ export abstract class Hub {
 		const members = this.#groupIndex.get(group);
 		if (!members) return;
 		const dead: string[] = [];
+		const fanOut = {};
 		for (const id of members) {
 			const client = this.#clients.get(id);
 			if (client) {
-				deliver(client, event, data);
+				deliver(client, event, data, fanOut);
 			} else {
 				dead.push(id);
 			}
@@ -622,8 +628,9 @@ export abstract class Hub {
 
 	/** Every client connected to this instance. */
 	#deliverToAll(event: string, data: unknown): void {
+		const fanOut = {};
 		for (const client of this.#clients.values()) {
-			deliver(client, event, data);
+			deliver(client, event, data, fanOut);
 		}
 	}
 
@@ -648,9 +655,10 @@ function deliver(
 	client: ConnectedHubClient,
 	event: string,
 	data: unknown,
+	fanOut?: object,
 ): void {
 	try {
-		client.send(event, data);
+		client.send(event, data, fanOut);
 	} catch {
 		// One client's transport is not the group's problem.
 	}

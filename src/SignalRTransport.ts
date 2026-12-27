@@ -421,6 +421,19 @@ export function registerHubRoutes<Ctx extends HubHttpContext, Route>(
 	};
 	/** Live connections by connectionId, so an upstream frame can answer downstream. */
 	const connections = new Map<string, Connection>();
+	/** The frame of an event sent to several clients, encoded for the first of them. */
+	const framesOfFanOut = new WeakMap<object, string>();
+	const invocationFrame = (
+		event: string,
+		data: unknown,
+		fanOut: object | undefined,
+	): string => {
+		const known = fanOut && framesOfFanOut.get(fanOut);
+		if (known !== undefined) return known;
+		const frame = adapter.encodeInvocation(event, [data]);
+		if (fanOut) framesOfFanOut.set(fanOut, frame);
+		return frame;
+	};
 	/** Open connections per owner, and the owner each client id counts against. */
 	const perOwner = new Map<string, number>();
 	const ownerOfClient = new Map<string, string>();
@@ -566,12 +579,12 @@ export function registerHubRoutes<Ctx extends HubHttpContext, Route>(
 			}
 		}, adapter.handshakeTimeoutMs);
 		connection.handshakeTimer.unref?.();
-		const send = (event: string, data: unknown): void => {
+		const send = (event: string, data: unknown, fanOut?: object): void => {
 			// A hub send is fire-and-forget by contract — the caller returns
 			// nothing — so a rejection here had nobody to reject to and took the
 			// process down over one client's socket.
 			downstream
-				.send(adapter.encodeInvocation(event, [data]))
+				.send(invocationFrame(event, data, fanOut))
 				.catch((error: unknown) => {
 					process.stderr.write(
 						`[relay/signalr] send to ${clientId} failed: ${

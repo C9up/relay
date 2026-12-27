@@ -143,6 +143,66 @@ async function connectedClient(hub: ChatHub) {
 }
 
 describe("relay > SignalR transport", () => {
+	it("encodes an event once for all the clients it goes to", async () => {
+		class NewsHub extends ChatHub {
+			encoded = 0;
+			#payload(text: string) {
+				return {
+					toJSON: () => {
+						this.encoded += 1;
+						return { text };
+					},
+				};
+			}
+			async onPublish(ctx: HubContext, text: string): Promise<void> {
+				ctx.broadcast("news", this.#payload(text));
+			}
+			async onRoom(ctx: HubContext, text: string): Promise<void> {
+				ctx.joinGroup("room");
+				ctx.group("room").send("said", this.#payload(text));
+			}
+		}
+		const hub = new NewsHub();
+		const { router } = mount(hub);
+		const streams = [];
+		let token = "";
+		for (let i = 0; i < 3; i++) {
+			const neg = context("/hubs/chat/negotiate");
+			await router.routes.get("POST /hubs/chat/negotiate")?.(neg);
+			token = (neg.body as { connectionToken: string }).connectionToken;
+			const stream = context(`/hubs/chat?id=${token}`);
+			await router.routes.get("GET /hubs/chat")?.(stream);
+			await router.routes.get("POST /hubs/chat")?.(
+				context(`/hubs/chat?id=${token}`, HANDSHAKE),
+			);
+			streams.push(stream);
+		}
+		const invoke = async (target: string, text: string) => {
+			const frame = JSON.stringify({ type: 1, target, arguments: [text] }) + RS;
+			await router.routes.get("POST /hubs/chat")?.(
+				context(`/hubs/chat?id=${token}`, frame),
+			);
+		};
+		const event = (target: string, text: string) =>
+			JSON.stringify({ type: 1, target, arguments: [{ text }] }) + RS;
+
+		// Two events in a row do not share a frame.
+		await invoke("publish", "one");
+		await invoke("publish", "two");
+		expect(hub.encoded).toBe(2);
+		for (const { sse } of streams) {
+			expect(sse.frames.slice(-2)).toEqual([
+				event("news", "one"),
+				event("news", "two"),
+			]);
+		}
+
+		await invoke("room", "hello");
+		expect(hub.encoded).toBe(3);
+		expect(streams[2]?.sse.frames.at(-1)).toBe(event("said", "hello"));
+		expect(streams[0]?.sse.frames.at(-1)).toBe(event("news", "two"));
+	});
+
 	it("negotiates a connection token", async () => {
 		const { router } = mount(new ChatHub());
 		const ctx = context("/hubs/chat/negotiate");
